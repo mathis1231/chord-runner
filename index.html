@@ -1,0 +1,977 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Chord Runner</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/phaser/3.70.0/phaser.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/meyda@5.6.3/dist/web/meyda.min.js"></script>
+<style>
+  html, body {
+    margin: 0; padding: 0; overflow: hidden;
+    background: #0a0e1a;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+  #game-container { width: 100vw; height: 100vh; }
+
+  /* Panneau de configuration audio (avant de jouer) */
+  #setup-panel {
+    position: fixed; inset: 0; background: rgba(10,14,26,0.97);
+    display: flex; align-items: center; justify-content: center;
+    z-index: 1000; color: white;
+  }
+  #setup-box {
+    background: #1a2138; border: 1px solid #3a4568; border-radius: 16px;
+    padding: 32px; width: min(440px, 90vw); text-align: center;
+  }
+  #setup-box h1 { font-size: 22px; margin-bottom: 4px; color: #8b5cf6; }
+  #setup-box p.sub { color: #8a93b8; font-size: 13px; margin-bottom: 24px; }
+  .mode-btn {
+    display: block; width: 100%; padding: 14px; margin-bottom: 10px;
+    border-radius: 10px; border: 1px solid #3a4568; background: #232b47;
+    color: white; font-size: 15px; cursor: pointer; text-align: left;
+    transition: border-color 0.15s;
+  }
+  .mode-btn:hover { border-color: #8b5cf6; }
+  .mode-btn .icon { font-size: 18px; margin-right: 8px; }
+  .mode-btn .desc { display: block; font-size: 11px; color: #8a93b8; margin-top: 3px; font-weight: normal; }
+  #midi-device-list { margin-top: 8px; font-size: 12px; color: #8a93b8; text-align: left; max-height: 100px; overflow-y: auto; }
+  #status-line { margin-top: 16px; font-size: 12px; color: #f59e0b; min-height: 18px; }
+  #start-game-btn {
+    margin-top: 16px; width: 100%; padding: 14px; border-radius: 10px; border: none;
+    background: #22c55e; color: white; font-size: 16px; font-weight: bold; cursor: pointer;
+    display: none;
+  }
+  #start-game-btn.ready { display: block; }
+</style>
+</head>
+<body>
+
+<div id="setup-panel">
+  <div id="setup-box">
+    <h1>🎹 Chord Runner</h1>
+    <p class="sub">Choisissez votre méthode de détection avant de commencer</p>
+
+    <button class="mode-btn" id="btn-midi">
+      <span class="icon">🎛️</span>Clavier MIDI
+      <span class="desc">Détection fiable — nécessite un clavier maître connecté en USB</span>
+    </button>
+    <div id="midi-device-list"></div>
+
+    <button class="mode-btn" id="btn-mic">
+      <span class="icon">🎤</span>Microphone
+      <span class="desc">Détection expérimentale — nécessite un piano acoustique et un environnement calme</span>
+    </button>
+
+    <div id="status-line"></div>
+    <button id="start-game-btn">Commencer à jouer →</button>
+  </div>
+</div>
+
+<div id="game-container"></div>
+
+<script>
+/* ============================================================
+   1. TABLE DES ACCORDS
+   Chaque accord = ensemble de classes de hauteur (0=Do..11=Si)
+   relatif à la fondamentale. On génère les 12 transpositions.
+   ============================================================ */
+const CHORD_TEMPLATES = {
+  'maj':  [0, 4, 7],
+  'min':  [0, 3, 7],
+  '7':    [0, 4, 7, 10],
+  'maj7': [0, 4, 7, 11],
+  'min7': [0, 3, 7, 10],
+  'dim':  [0, 3, 6],
+};
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const CHORD_SUFFIX = { 'maj': '', 'min': 'm', '7': '7', 'maj7': 'maj7', 'min7': 'm7', 'dim': 'dim' };
+
+// Génère toutes les combinaisons nom -> set de pitch-classes
+function buildAllChords() {
+  const chords = {};
+  for (let root = 0; root < 12; root++) {
+    for (const type in CHORD_TEMPLATES) {
+      const pcs = CHORD_TEMPLATES[type].map(iv => (root + iv) % 12);
+      const name = NOTE_NAMES[root] + CHORD_SUFFIX[type];
+      chords[name] = pcs;
+    }
+  }
+  return chords;
+}
+const ALL_CHORDS = buildAllChords();
+
+// Niveau 1 du jeu : accords majeurs simples uniquement
+const LEVEL_CHORD_POOL = ['C','D','E','F','G','A','B'];
+
+/* ============================================================
+   2. MODULE DE DÉTECTION — interface commune
+   Expose : ChordDetector.getCurrentChord() -> string | null
+            ChordDetector.getStatus() -> 'idle'|'listening'|'detected'
+   Les deux implémentations (MIDI et micro) respectent cette interface
+   pour que le jeu n'ait jamais à savoir laquelle est active.
+   ============================================================ */
+const ChordDetector = {
+  mode: null, // 'midi' | 'mic'
+  activeNotesMIDI: new Set(),
+  currentChordName: null,
+  lastDetectionTime: 0,
+
+  // --- MIDI ---
+  async initMIDI() {
+    if (!navigator.requestMIDIAccess) {
+      throw new Error('Web MIDI non supporté par ce navigateur (utilisez Chrome/Edge).');
+    }
+    const access = await navigator.requestMIDIAccess();
+    const inputs = Array.from(access.inputs.values());
+    if (inputs.length === 0) throw new Error('Aucun périphérique MIDI détecté.');
+
+    inputs.forEach(input => {
+      input.onmidimessage = (msg) => this._handleMIDIMessage(msg);
+    });
+    this.mode = 'midi';
+    return inputs.map(i => i.name);
+  },
+
+  _handleMIDIMessage(msg) {
+    const [status, note, velocity] = msg.data;
+    const command = status & 0xf0;
+    if (command === 0x90 && velocity > 0) {
+      this.activeNotesMIDI.add(note % 12);
+    } else if (command === 0x80 || (command === 0x90 && velocity === 0)) {
+      this.activeNotesMIDI.delete(note % 12);
+    }
+    this._matchChordFromPitchClasses(Array.from(this.activeNotesMIDI));
+  },
+
+  // --- Microphone (Meyda chromagramme + template matching) ---
+  async initMic() {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: {
+      echoCancellation: false, noiseSuppression: false, autoGainControl: false
+    }});
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const source = audioCtx.createMediaStreamSource(stream);
+
+    this._chromaBuffer = []; // lissage temporel sur quelques frames
+    const analyzer = Meyda.createMeydaAnalyzer({
+      audioContext: audioCtx,
+      source: source,
+      bufferSize: 4096,
+      featureExtractors: ['chroma'],
+      callback: (features) => this._handleChromaFrame(features.chroma)
+    });
+    analyzer.start();
+    this.mode = 'mic';
+  },
+
+  _handleChromaFrame(chroma) {
+    // chroma = tableau de 12 valeurs d'énergie (0..1) par classe de hauteur
+    // Lissage sur les 5 dernières frames pour réduire le bruit transitoire
+    this._chromaBuffer.push(chroma);
+    if (this._chromaBuffer.length > 5) this._chromaBuffer.shift();
+
+    const avg = new Array(12).fill(0);
+    this._chromaBuffer.forEach(frame => frame.forEach((v, i) => avg[i] += v));
+    avg.forEach((v, i) => avg[i] = v / this._chromaBuffer.length);
+
+    // Seuil de silence : si l'énergie totale est trop faible, pas de détection
+    const totalEnergy = avg.reduce((a, b) => a + b, 0);
+    if (totalEnergy < 0.15) {
+      this.currentChordName = null;
+      return;
+    }
+
+    // Normalise le chromagramme (0..1)
+    const maxV = Math.max(...avg);
+    const normChroma = avg.map(v => v / (maxV || 1));
+
+    this._matchChordFromChroma(normChroma);
+  },
+
+  // Template matching pour le mode micro : corrélation entre chroma observé et templates théoriques
+  _matchChordFromChroma(normChroma) {
+    let bestScore = -Infinity;
+    let bestChord = null;
+
+    for (const chordName in ALL_CHORDS) {
+      const pcs = ALL_CHORDS[chordName];
+      // Score = somme de l'énergie sur les notes attendues - pénalité sur les notes non attendues
+      let score = 0;
+      for (let pc = 0; pc < 12; pc++) {
+        const expected = pcs.includes(pc) ? 1 : 0;
+        score += expected ? normChroma[pc] * 2 : -normChroma[pc] * 0.5;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestChord = chordName;
+      }
+    }
+
+    // Seuil de confiance minimal pour éviter les faux positifs constants
+    const CONFIDENCE_THRESHOLD = 1.2;
+    if (bestScore >= CONFIDENCE_THRESHOLD) {
+      this.currentChordName = bestChord;
+      this.lastDetectionTime = performance.now();
+    } else {
+      this.currentChordName = null;
+    }
+  },
+
+  // Pour le MIDI : correspondance exacte de l'ensemble de notes actives
+  _matchChordFromPitchClasses(activePcs) {
+    if (activePcs.length < 2) { this.currentChordName = null; return; }
+    const sortedActive = [...activePcs].sort((a,b) => a-b).join(',');
+
+    for (const chordName in ALL_CHORDS) {
+      const sortedChord = [...ALL_CHORDS[chordName]].sort((a,b) => a-b).join(',');
+      if (sortedChord === sortedActive) {
+        this.currentChordName = chordName;
+        this.lastDetectionTime = performance.now();
+        return;
+      }
+    }
+    this.currentChordName = null;
+  },
+
+  getCurrentChord() {
+    // Fenêtre de tolérance : un accord détecté reste "valide" 300ms
+    // pour absorber la latence d'analyse audio (voir doc technique)
+    if (this.currentChordName && (performance.now() - this.lastDetectionTime) < 300) {
+      return this.currentChordName;
+    }
+    if (this.mode === 'midi' && this.currentChordName) return this.currentChordName;
+    return null;
+  }
+};
+
+/* ============================================================
+   3. UI DE CONFIGURATION (avant de lancer le jeu)
+   ============================================================ */
+const statusLine = document.getElementById('status-line');
+const startBtn = document.getElementById('start-game-btn');
+let gameReady = false;
+
+document.getElementById('btn-midi').addEventListener('click', async () => {
+  statusLine.textContent = 'Connexion MIDI en cours...';
+  statusLine.style.color = '#f59e0b';
+  try {
+    const deviceNames = await ChordDetector.initMIDI();
+    statusLine.textContent = `✓ Connecté : ${deviceNames.join(', ')}`;
+    statusLine.style.color = '#22c55e';
+    gameReady = true;
+    startBtn.classList.add('ready');
+  } catch (e) {
+    statusLine.textContent = `✗ ${e.message}`;
+    statusLine.style.color = '#ef4444';
+  }
+});
+
+document.getElementById('btn-mic').addEventListener('click', async () => {
+  statusLine.textContent = 'Demande d\'accès au micro...';
+  statusLine.style.color = '#f59e0b';
+  try {
+    await ChordDetector.initMic();
+    statusLine.textContent = '✓ Micro actif — jouez un accord pour tester';
+    statusLine.style.color = '#22c55e';
+    gameReady = true;
+    startBtn.classList.add('ready');
+  } catch (e) {
+    statusLine.textContent = `✗ Accès micro refusé ou indisponible : ${e.message}`;
+    statusLine.style.color = '#ef4444';
+  }
+});
+
+startBtn.addEventListener('click', () => {
+  if (!gameReady) return;
+  document.getElementById('setup-panel').style.display = 'none';
+  launchGame();
+});
+
+/* ============================================================
+   4. LE JEU (Phaser.js)
+   ============================================================ */
+function launchGame() {
+
+class GameScene extends Phaser.Scene {
+  constructor() { super('GameScene'); }
+
+  preload() {
+    // Génération procédurale de textures simples (rectangles/formes colorées)
+    // pour rester 100% autonome sans assets externes à charger.
+    this._makeTextures();
+  }
+
+  // fillGradientStyle ne se rend pas fiablement sur les textures générées via generateTexture()
+  // (limite documentée de l'API Canvas sous-jacente). On simule un dégradé vertical
+  // en empilant des bandes horizontales dont la couleur est interpolée pas à pas.
+  _drawVerticalGradient(g, x, y, w, h, colorTop, colorBottom, steps = 24) {
+    const c1 = Phaser.Display.Color.IntegerToColor(colorTop);
+    const c2 = Phaser.Display.Color.IntegerToColor(colorBottom);
+    const stepH = h / steps;
+    for (let i = 0; i < steps; i++) {
+      const t = i / (steps - 1);
+      const col = Phaser.Display.Color.Interpolate.ColorWithColor(c1, c2, steps, i);
+      const colorInt = Phaser.Display.Color.GetColor(col.r, col.g, col.b);
+      g.fillStyle(colorInt, 1);
+      g.fillRect(x, y + i * stepH, w, stepH + 1); // +1 pour éviter les liserés
+    }
+  }
+
+  // Dessine une pose de course/saut du personnage sur un canvas 54x90 (agrandi),
+  // avec des jambes/bras dont l'angle dépend de legPhase (0-4) pour simuler la foulée.
+  _drawRunnerFrame(g, textureKey, { legPhase, bob, armPhase }) {
+    const W = 54, H = 90;
+    const cx = 27;           // centre horizontal
+    const bodyY = 14 + bob;  // le torse "rebondit" légèrement selon la phase
+
+    // Ombre au sol (fixe, ne bouge pas avec le bob pour rester ancrée au sol)
+    g.fillStyle(0x000000, 0.18);
+    g.fillEllipse(cx, 84, 34, 10);
+
+    // --- Jambes : angles différents selon la phase de foulée ---
+    // legPhase 0/2 = jambes croisées (une devant, une derrière)
+    // legPhase 1/3 = jambes écartées (phase d'appui max)
+    // legPhase 4 = jambes repliées sous le corps (saut)
+    let legBackX = cx - 8, legBackY = 46, legBackAngle = 0;
+    let legFrontX = cx + 8, legFrontY = 46, legFrontAngle = 0;
+
+    if (legPhase === 0) { legBackX -= 4; legFrontX += 2; }
+    else if (legPhase === 1) { legBackX -= 10; legFrontX += 10; legBackY -= 2; }
+    else if (legPhase === 2) { legBackX += 2; legFrontX -= 4; }
+    else if (legPhase === 3) { legBackX += 10; legFrontX -= 10; legFrontY -= 2; }
+    else if (legPhase === 4) { legBackX = cx - 6; legFrontX = cx + 10; legBackY = 40; legFrontY = 38; }
+
+    g.fillStyle(0x2C3E50);
+    g.fillRoundedRect(legBackX - 6, bodyY + 32, 14, 26, 6);
+    g.fillStyle(0x34495E);
+    g.fillRoundedRect(legFrontX - 6, bodyY + 32, 14, 26, 6);
+    // chaussures
+    g.fillStyle(0x1a1a1a);
+    g.fillRoundedRect(legBackX - 7, bodyY + 54, 17, 8, 4);
+    g.fillRoundedRect(legFrontX - 7, bodyY + 54, 17, 8, 4);
+
+    // --- Torse ---
+    g.fillStyle(0xE8A24A);
+    g.fillRoundedRect(cx - 15, bodyY, 30, 34, 10);
+    g.fillStyle(0xD98C3A);
+    g.fillRoundedRect(cx - 15, bodyY, 30, 13, 10); // ombre torse haut
+
+    // --- Bras : oscillent en opposition de phase avec les jambes ---
+    let armBackX = cx - 16, armFrontX = cx + 16, armY = bodyY + 8;
+    if (armPhase === 1) { armBackX -= 6; armFrontX -= 2; }
+    else if (armPhase === 2) { armBackX += 2; armFrontX += 2; }
+    else if (armPhase === 3) { armBackX += 6; armFrontX -= 6; armY -= 2; }
+    else if (armPhase === 4) { armY -= 14; } // bras levés au saut
+
+    g.fillStyle(0xD98C3A);
+    g.fillRoundedRect(armBackX - 5, armY, 10, 24, 5);
+    g.fillStyle(0xE8A24A);
+    g.fillRoundedRect(armFrontX - 5, armY, 10, 24, 5);
+
+    // --- Tête ---
+    g.fillStyle(0xF5CBA7);
+    g.fillCircle(cx, bodyY - 8, 14);
+    g.fillStyle(0x3A2A1E);
+    g.fillEllipse(cx, bodyY - 17, 18, 9); // cheveux
+    // petit détail visage (yeux) pour donner du caractère
+    g.fillStyle(0x2C2C2C);
+    g.fillCircle(cx + 4, bodyY - 8, 1.6);
+
+    g.generateTexture(textureKey, W, H);
+    g.clear();
+  }
+
+  // Pose de mort/impact : personnage basculé, bras écartés, expression de choc
+  _drawDeathFrame(g, textureKey) {
+    const W = 54, H = 90;
+    const cx = 27, bodyY = 30; // corps plus bas, comme s'il tombait
+
+    g.fillStyle(0x000000, 0.18);
+    g.fillEllipse(cx, 84, 34, 10);
+
+    // Jambes pliées, déséquilibrées
+    g.fillStyle(0x2C3E50);
+    g.fillRoundedRect(cx - 20, bodyY + 30, 14, 24, 6);
+    g.fillStyle(0x34495E);
+    g.fillRoundedRect(cx + 8, bodyY + 26, 14, 22, 6);
+    g.fillStyle(0x1a1a1a);
+    g.fillRoundedRect(cx - 21, bodyY + 50, 17, 8, 4);
+    g.fillRoundedRect(cx + 7, bodyY + 46, 17, 8, 4);
+
+    // Torse incliné (simulé par un rectangle légèrement décalé, pas de vraie rotation ici
+    // pour rester simple ; le tween de rotation du sprite fera le reste visuellement)
+    g.fillStyle(0xE8A24A);
+    g.fillRoundedRect(cx - 15, bodyY, 30, 32, 10);
+    g.fillStyle(0xD98C3A);
+    g.fillRoundedRect(cx - 15, bodyY, 30, 12, 10);
+
+    // Bras écartés en signe de choc
+    g.fillStyle(0xD98C3A);
+    g.fillRoundedRect(cx - 30, bodyY - 4, 10, 22, 5);
+    g.fillStyle(0xE8A24A);
+    g.fillRoundedRect(cx + 20, bodyY - 4, 10, 22, 5);
+
+    // Tête avec expression choquée (yeux écarquillés = deux points noirs plus grands)
+    g.fillStyle(0xF5CBA7);
+    g.fillCircle(cx, bodyY - 10, 14);
+    g.fillStyle(0x3A2A1E);
+    g.fillEllipse(cx, bodyY - 19, 18, 9);
+    g.fillStyle(0x2C2C2C);
+    g.fillCircle(cx - 4, bodyY - 10, 2.2);
+    g.fillCircle(cx + 4, bodyY - 10, 2.2);
+
+    g.generateTexture(textureKey, W, H);
+    g.clear();
+  }
+
+  _makeTextures() {
+    const g = this.make.graphics({ x: 0, y: 0, add: false });
+
+    // ---------- CIEL (dégradé doux bleu ciel -> bleu clair horizon) ----------
+    this._drawVerticalGradient(g, 0, 0, 256, 256, 0x5FB8E0, 0xCDEEF8, 20);
+    g.generateTexture('sky', 256, 256); g.clear();
+
+    // ---------- MER (dégradé bleu profond -> bleu turquoise avec reflets) ----------
+    this._drawVerticalGradient(g, 0, 0, 256, 220, 0x1B6FA8, 0x4FB3D9, 16);
+    // reflets de vagues
+    g.fillStyle(0xFFFFFF, 0.18);
+    for (let i = 0; i < 14; i++) {
+      const x = (i * 37) % 256, y = 20 + (i * 53) % 180;
+      g.fillEllipse(x, y, 22, 3);
+    }
+    g.generateTexture('sea', 256, 220); g.clear();
+
+    // ---------- PLAGE (dégradé sable + grain + ligne d'écume) ----------
+    this._drawVerticalGradient(g, 0, 0, 256, 100, 0xF3E4BE, 0xE0C888, 10);
+    g.fillStyle(0xFFFFFF, 0.55);
+    g.fillEllipse(0, 4, 256, 10);
+    g.fillStyle(0xD9C088, 0.4);
+    for (let i = 0; i < 30; i++) {
+      g.fillCircle((i * 29) % 256, 20 + (i * 17) % 70, 1.5);
+    }
+    g.generateTexture('sand', 256, 100); g.clear();
+
+    // ---------- COLLINE / FORÊT en dégradé de verts (multi-couches, style capture) ----------
+    g.fillStyle(0x3D8B4F, 1);
+    g.fillRoundedRect(0, 20, 256, 120, {tl:40, tr:40, bl:0, br:0});
+    // on ré-applique un dégradé par-dessus via un masque de bandes (approximation visuelle suffisante)
+    this._drawVerticalGradient(g, 0, 20, 256, 120, 0x4FA05C, 0x2E6E3E, 12);
+    g.generateTexture('hill_back', 256, 140); g.clear();
+
+    this._drawVerticalGradient(g, 0, 10, 256, 100, 0x6BC169, 0x3D8B4F, 12);
+    g.generateTexture('hill_front', 256, 110); g.clear();
+
+    // ---------- ARBRE rond façon capture (feuillage ovale + tronc) ----------
+    g.fillStyle(0x2E6E3E); g.fillEllipse(24, 30, 44, 34);
+    g.fillStyle(0x4CAF50); g.fillEllipse(18, 24, 34, 26);
+    g.fillStyle(0x6FBF6C); g.fillEllipse(14, 18, 16, 12); // reflet lumière
+    g.fillStyle(0x6B4226); g.fillRect(20, 46, 8, 14);
+    g.generateTexture('tree', 48, 62); g.clear();
+
+    // ---------- SAPIN pointu (variante décor) ----------
+    g.fillStyle(0x2D5A3D);
+    g.fillTriangle(15, 0, 0, 26, 30, 26);
+    g.fillTriangle(15, 14, 2, 42, 28, 42);
+    g.fillStyle(0x6B4226); g.fillRect(12, 42, 6, 10);
+    g.generateTexture('pine', 30, 52); g.clear();
+
+    // ---------- MAISON style village (toit pointu + mur clair) ----------
+    g.fillStyle(0xF4E4C8); g.fillRect(4, 22, 40, 30);
+    g.fillStyle(0xC0392B); g.fillTriangle(0, 22, 48, 22, 24, 0);
+    g.fillStyle(0x8B5A2B); g.fillRect(18, 34, 12, 18); // porte
+    g.fillStyle(0xAEDFF7); g.fillRect(8, 28, 8, 8); // fenêtre
+    g.fillStyle(0xAEDFF7); g.fillRect(32, 28, 8, 8);
+    g.generateTexture('house', 48, 52); g.clear();
+
+    // ---------- EOLIENNE ----------
+    g.fillStyle(0xF2F2F2); g.fillRect(14, 20, 4, 60);
+    g.fillStyle(0xFFFFFF);
+    g.fillEllipse(16, 20, 3, 26);
+    g.save && null;
+    g.generateTexture('windmill_pole', 32, 82); g.clear();
+    g.fillStyle(0xFFFFFF, 0.95);
+    g.fillEllipse(20, 4, 6, 22);
+    g.generateTexture('windmill_blade', 40, 8); g.clear();
+
+    // ---------- VOILIER ----------
+    g.fillStyle(0xFFFFFF);
+    g.fillTriangle(4, 30, 4, 4, 26, 30);
+    g.fillStyle(0xE8E8E8);
+    g.fillTriangle(4, 30, 4, 10, -14, 30);
+    g.fillStyle(0x8B5A2B); g.fillRect(-16, 30, 44, 6);
+    g.generateTexture('sailboat', 44, 40); g.clear();
+
+    // ---------- MONTGOLFIÈRE ----------
+    g.fillStyle(0xE85D5D); g.fillEllipse(24, 22, 40, 46);
+    g.fillStyle(0xF2A93B); g.fillEllipse(24, 14, 40, 30);
+    g.fillStyle(0xFFFFFF, 0.3); g.fillEllipse(14, 10, 14, 20);
+    g.fillStyle(0x6B4226); g.fillRect(16, 50, 16, 12);
+    g.lineStyle(2, 0x6B4226, 0.8);
+    g.lineBetween(8, 42, 18, 50); g.lineBetween(40, 42, 30, 50);
+    g.generateTexture('balloon', 48, 64); g.clear();
+
+    // ---------- NUAGE doux (superposition d'ellipses) ----------
+    g.fillStyle(0xFFFFFF, 0.95);
+    g.fillEllipse(30, 24, 44, 26);
+    g.fillEllipse(55, 18, 40, 24);
+    g.fillEllipse(78, 24, 38, 22);
+    g.fillEllipse(45, 30, 60, 20);
+    g.generateTexture('cloud', 108, 46); g.clear();
+
+    // ---------- PERSONNAGE : 6 poses distinctes pour l'animation ----------
+    // Taille agrandie (54x90 au lieu de 36x60) + silhouette redessinée par pose.
+    // Frames de course : les jambes et le torse alternent pour donner l'illusion de foulée.
+    this._drawRunnerFrame(g, 'player_run1', { legPhase: 0,   bob: 0,  armPhase: 0   });
+    this._drawRunnerFrame(g, 'player_run2', { legPhase: 1,   bob: -4, armPhase: 1   });
+    this._drawRunnerFrame(g, 'player_run3', { legPhase: 2,   bob: 0,  armPhase: 2   });
+    this._drawRunnerFrame(g, 'player_run4', { legPhase: 3,   bob: -4, armPhase: 3   });
+
+    // Pose de saut : jambes repliées sous le corps, bras levés
+    this._drawRunnerFrame(g, 'player_jump', { legPhase: 4, bob: -8, armPhase: 4 });
+
+    // Pose de mort/impact : personnage basculé en arrière, bras écartés
+    this._drawDeathFrame(g, 'player_hit');
+
+    // Alias de compatibilité (texture par défaut avant lancement des animations)
+    this._drawRunnerFrame(g, 'player', { legPhase: 0, bob: 0, armPhase: 0 });
+
+    // ---------- CAISSE EN BOIS (planches horizontales + cerclage) ----------
+    g.fillStyle(0xA9702F); g.fillRoundedRect(0, 0, 64, 64, 6);
+    g.fillStyle(0x8B5A2B);
+    for (let row = 0; row < 4; row++) g.fillRect(2, 2 + row*15, 60, 12);
+    g.lineStyle(2, 0x6B4020, 0.6);
+    for (let row = 0; row < 4; row++) g.strokeRect(2, 2 + row*15, 60, 12);
+    g.fillStyle(0x5D3A1A); g.fillRect(4, 4, 6, 56); g.fillRect(54, 4, 6, 56); // cerclage vertical
+    g.lineStyle(3, 0x5D3A1A, 1); g.strokeRoundedRect(1, 1, 62, 62, 6);
+    g.generateTexture('crate', 64, 64); g.clear();
+
+    // ---------- ETOILE BONUS ----------
+    g.fillStyle(0xFFD700);
+    const starPoints = [];
+    for (let i = 0; i < 10; i++) {
+      const r = i % 2 === 0 ? 14 : 6;
+      const a = (Math.PI / 5) * i - Math.PI/2;
+      starPoints.push(new Phaser.Geom.Point(14 + Math.cos(a)*r, 14 + Math.sin(a)*r));
+    }
+    g.fillPoints(starPoints, true);
+    g.fillStyle(0xFFF3B0, 0.7); g.fillCircle(11, 10, 4);
+    g.generateTexture('star', 28, 28); g.clear();
+
+    // ---------- PARTICULES FEEDBACK ----------
+    g.fillStyle(0x22c55e); g.fillCircle(8,8,8);
+    g.fillStyle(0xFFFFFF, 0.5); g.fillCircle(6,6,3);
+    g.generateTexture('spark_good', 16, 16); g.clear();
+
+    g.fillStyle(0xef4444); g.fillCircle(8,8,8);
+    g.fillStyle(0xFFFFFF, 0.4); g.fillCircle(6,6,3);
+    g.generateTexture('spark_bad', 16, 16); g.clear();
+
+    g.destroy();
+  }
+
+  create() {
+    const W = this.scale.width, H = this.scale.height;
+    this.groundY = H - 90;
+
+    // --- Décor parallaxe multi-couches (style illustration douce) ---
+    this.sky = this.add.tileSprite(W/2, H/2, W, H, 'sky').setScrollFactor(0);
+
+    // Nuages épars à plusieurs hauteurs/échelles
+    this.cloudSprites = [];
+    for (let i = 0; i < 6; i++) {
+      const c = this.add.image(Phaser.Math.Between(0, W), Phaser.Math.Between(30, 160), 'cloud')
+        .setScale(Phaser.Math.FloatBetween(0.5, 1.1))
+        .setAlpha(0.9).setScrollFactor(0);
+      c.parallax = Phaser.Math.FloatBetween(0.05, 0.15);
+      this.cloudSprites.push(c);
+    }
+
+    // Montgolfière flottante (élément décoratif animé, comme la capture)
+    this.balloon = this.add.image(W * 0.7, 120, 'balloon').setScale(1.1).setScrollFactor(0);
+    this.tweens.add({ targets: this.balloon, y: '+=18', duration: 3200, yoyo: true, repeat: -1, ease: 'Sine.inOut' });
+
+    // Eolienne au loin avec pales rotatives
+    this.windmillPole = this.add.image(W * 0.22, this.groundY - 130, 'windmill_pole').setScale(0.9).setScrollFactor(0).setAlpha(0.85);
+    this.windmillBlades = this.add.container(W * 0.22 + 1, this.groundY - 145);
+    for (let i = 0; i < 3; i++) {
+      const blade = this.add.image(0, 0, 'windmill_blade').setOrigin(0, 0.5).setRotation((i * Math.PI * 2) / 3);
+      this.windmillBlades.add(blade);
+    }
+    this.windmillBlades.setScrollFactor(0);
+
+    // Collines / forêt en dégradé (deux couches de profondeur)
+    this.hillBack = this.add.tileSprite(W/2, this.groundY - 60, W, 140, 'hill_back').setScrollFactor(0);
+    this.hillFront = this.add.tileSprite(W/2, this.groundY - 10, W, 110, 'hill_front').setScrollFactor(0);
+
+    // Mer avec horizon net
+    this.sea = this.add.tileSprite(W/2, this.groundY - 20, W, 220, 'sea').setScrollFactor(0);
+
+    // Voiliers sur l'eau
+    this.sailboats = [];
+    for (let i = 0; i < 3; i++) {
+      const b = this.add.image(Phaser.Math.Between(0, W), this.groundY - Phaser.Math.Between(50, 110), 'sailboat')
+        .setScale(Phaser.Math.FloatBetween(0.5, 0.8)).setScrollFactor(0).setAlpha(0.95);
+      b.parallax = 0.25;
+      this.sailboats.push(b);
+    }
+
+    // Plage
+    this.sand = this.add.tileSprite(W/2, this.groundY + 45, W, 90, 'sand').setScrollFactor(0);
+
+    // Bande d'arbres/maisons au premier plan (juste avant la ligne de course)
+    this.decorLayer = this.add.container(0, 0).setScrollFactor(0);
+    this._populateDecorRow(W);
+
+    this.parallaxSpeeds = { sea: 0.3, clouds: 0.15, hillFront: 0.5, hillBack: 0.25, decor: 0.9, sand: 1.0 };
+
+    // --- Joueur ---
+    this.player = this.physics.add.sprite(180, this.groundY - 22, 'player_run1');
+    this.player.setScale(1.6); // personnage agrandi, comme demandé
+    this.player.setCollideWorldBounds(false);
+    this.player.body.setGravityY(1800);
+    // Le corps de collision doit rester cohérent malgré l'agrandissement visuel :
+    // on le resserre pour éviter des collisions trop généreuses avec les caisses.
+    this.player.body.setSize(30, 60).setOffset(12, 24);
+    this.isJumping = false;
+    this.isDead = false;
+
+    // Animation de course : alterne les 4 poses de foulée en boucle continue.
+    // Chaque texture générée séparément est déclarée comme "frame" via sa clé.
+    this.anims.create({
+      key: 'run',
+      frames: [
+        { key: 'player_run1' }, { key: 'player_run2' },
+        { key: 'player_run3' }, { key: 'player_run4' }
+      ],
+      frameRate: 8,
+      repeat: -1
+    });
+    this.anims.create({
+      key: 'jump',
+      frames: [{ key: 'player_jump' }],
+      frameRate: 1
+    });
+    this.anims.create({
+      key: 'hit',
+      frames: [{ key: 'player_hit' }],
+      frameRate: 1
+    });
+
+    this.player.play('run');
+
+    // Sol physique invisible
+    this.groundBody = this.physics.add.staticGroup();
+    const groundRect = this.add.rectangle(W/2, this.groundY + 22, W*4, 10, 0x000000, 0);
+    this.physics.add.existing(groundRect, true);
+    this.groundCollider = groundRect;
+    this.physics.add.collider(this.player, this.groundCollider);
+
+    // --- Groupe d'obstacles ---
+    this.obstacles = this.physics.add.group();
+    this.currentObstacle = null;
+    this.gameSpeed = 220;
+
+    // --- Etat de jeu ---
+    this.lives = 5;
+    this.stars = 0;
+    this.correct = 0;
+    this.wrong = 0;
+    this.timeLeft = 55;
+    this.gameOver = false;
+    this.requiredChord = null;
+    this.obstacleResolved = false;
+
+    // --- HUD ---
+    this._buildHUD(W, H);
+
+    // --- Timer de jeu ---
+    this.time.addEvent({ delay: 1000, loop: true, callback: () => this._tickTimer() });
+
+    // --- Spawner d'obstacles ---
+    this._spawnNextObstacle();
+
+    // Collision joueur/obstacle
+    this.physics.add.overlap(this.player, this.obstacles, (player, obstacle) => {
+      this._handleObstacleImpact(obstacle);
+    });
+  }
+
+  _populateDecorRow(W) {
+    // Bande de décor variée (maisons, arbres, sapins) posée sur la colline avant,
+    // recyclée en boucle pour donner l'illusion d'un village continu.
+    this.decorItems = [];
+    const types = ['tree', 'pine', 'house', 'tree', 'pine'];
+    let x = -40;
+    while (x < W + 200) {
+      const type = types[Phaser.Math.Between(0, types.length - 1)];
+      const scale = Phaser.Math.FloatBetween(0.7, 1.0);
+      const item = this.add.image(x, this.groundY - 6, type)
+        .setOrigin(0.5, 1).setScale(scale).setScrollFactor(0);
+      this.decorLayer.add(item);
+      this.decorItems.push(item);
+      x += Phaser.Math.Between(90, 170);
+    }
+  }
+
+  // Petit utilitaire : panneau arrondi avec ombre douce, façon carte élevée (comme la capture)
+  _roundPanel(x, y, w, h, radius=14, fillColor=0x1a2138, alpha=0.88) {
+    const shadow = this.add.rectangle(x+3, y+4, w, h, 0x000000, 0.18).setScrollFactor(0);
+    shadow.setOrigin(0,0);
+    const g = this.add.graphics().setScrollFactor(0);
+    g.fillStyle(fillColor, alpha);
+    g.fillRoundedRect(x, y, w, h, radius);
+    g.lineStyle(1.5, 0xffffff, 0.12);
+    g.strokeRoundedRect(x, y, w, h, radius);
+    return g;
+  }
+
+  _buildHUD(W, H) {
+    const style = { fontFamily: 'Arial', fontSize: '18px', color: '#ffffff', fontStyle: 'bold' };
+
+    // --- Boutons ronds en haut à gauche (maison / plein écran / réglages), façon capture ---
+    const iconY = 28, iconR = 22;
+    ['🏠', '⛶', '⚙️'].forEach((icon, i) => {
+      const cx = 30 + i * 56;
+      const circle = this.add.graphics().setScrollFactor(0);
+      circle.fillStyle(0x1a2138, 0.85);
+      circle.fillCircle(cx, iconY, iconR);
+      circle.lineStyle(2, 0xffffff, 0.5);
+      circle.strokeCircle(cx, iconY, iconR);
+      this.add.text(cx, iconY, icon, {fontSize:'18px'}).setOrigin(0.5).setScrollFactor(0);
+    });
+
+    // --- Colonne stats verticale à droite (vies, étoiles, chrono) façon capture ---
+    const colX = W - 34;
+    this.livesText = this.add.text(colX, 18, `❤ ${this.lives}`, {...style, color:'#ff6b81', fontSize:'22px'}).setOrigin(0.5,0).setScrollFactor(0);
+    this.starsText = this.add.text(colX, 46, `★ ${this.stars}`, {...style, color:'#FFD700', fontSize:'22px'}).setOrigin(0.5,0).setScrollFactor(0);
+    this.timerText = this.add.text(colX, 74, `⏱ 00:55`, {...style, color:'#2dd4bf', fontSize:'20px'}).setOrigin(0.5,0).setScrollFactor(0);
+    this.levelText = this.add.text(colX, 102, 'Level 1:\nMajor Chords', {...style, color:'#a78bfa', fontSize:'13px', align:'center'}).setOrigin(0.5,0).setScrollFactor(0);
+
+    // --- Panneau stats de session (carte flottante sous les boutons) ---
+    const statsW = 190, statsX = 20, statsY = 66;
+    this._roundPanel(statsX, statsY, statsW, 92, 14);
+    this.add.text(statsX+12, statsY+8, 'SESSION STATS', {fontFamily:'Arial', fontSize:'11px', color:'#8a93b8', fontStyle:'bold'}).setScrollFactor(0);
+    this.correctText = this.add.text(statsX+12, statsY+28, '✓ Correct: 0', {fontFamily:'Arial', fontSize:'13px', color:'#22c55e', fontStyle:'bold'}).setScrollFactor(0);
+    this.wrongText = this.add.text(statsX+12, statsY+48, '✗ Wrong: 0', {fontFamily:'Arial', fontSize:'13px', color:'#ef4444', fontStyle:'bold'}).setScrollFactor(0);
+    this.accuracyText = this.add.text(statsX+12, statsY+68, '◎ Accuracy: 0%', {fontFamily:'Arial', fontSize:'13px', color:'#f59e0b', fontStyle:'bold'}).setScrollFactor(0);
+
+    // --- Panneau bas : accord requis + détection (carte large, façon capture) ---
+    const bpW = W - 40, bpH = 96, bpX = 20, bpY = H - bpH - 16;
+    this._roundPanel(bpX, bpY, bpW, bpH, 18, 0x1a2138, 0.92);
+
+    this.requiredLabel = this.add.text(bpX+24, bpY+14, 'REQUIRED CHORD:', {fontFamily:'Arial', fontSize:'12px', color:'#8a93b8', fontStyle:'bold'}).setScrollFactor(0);
+    this.requiredChordBadge = this.add.graphics().setScrollFactor(0);
+    this.requiredChordBadge.fillStyle(0x3b2f66, 1);
+    this.requiredChordBadge.fillRoundedRect(bpX+24, bpY+34, 90, 44, 10);
+    this.requiredChordText = this.add.text(bpX+69, bpY+56, '--', {fontFamily:'Arial', fontSize:'24px', color:'#c4b5fd', fontStyle:'bold'}).setOrigin(0.5).setScrollFactor(0);
+
+    this.detectedLabel = this.add.text(bpX + bpW - 200, bpY+14, 'PITCH DETECTION:', {fontFamily:'Arial', fontSize:'12px', color:'#8a93b8', fontStyle:'bold'}).setScrollFactor(0);
+    this.detectedChordBadge = this.add.graphics().setScrollFactor(0);
+    this.detectedChordBadge.fillStyle(0x123047, 1);
+    this.detectedChordBadge.fillRoundedRect(bpX + bpW - 200, bpY+34, 176, 44, 10);
+    this.detectedChordText = this.add.text(bpX + bpW - 112, bpY+56, '--', {fontFamily:'Arial', fontSize:'24px', color:'#38bdf8', fontStyle:'bold'}).setOrigin(0.5).setScrollFactor(0);
+
+    this.modeText = this.add.text(W - 24, bpY - 8, `MODE: ${ChordDetector.mode.toUpperCase()}`, {fontFamily:'Arial', fontSize:'11px', color:'#6b7280', fontStyle:'bold'}).setScrollFactor(0).setOrigin(1,1);
+  }
+
+  _tickTimer() {
+    if (this.gameOver) return;
+    this.timeLeft--;
+    const m = String(Math.floor(this.timeLeft/60)).padStart(2,'0');
+    const s = String(this.timeLeft%60).padStart(2,'0');
+    this.timerText.setText(`⏱ ${m}:${s}`);
+    if (this.timeLeft <= 0) this._endGame(true);
+  }
+
+  _spawnNextObstacle() {
+    if (this.gameOver) return;
+    const W = this.scale.width;
+    const chordName = LEVEL_CHORD_POOL[Phaser.Math.Between(0, LEVEL_CHORD_POOL.length - 1)];
+
+    const obstacle = this.obstacles.create(W + 100, this.groundY - 8, 'crate');
+    obstacle.body.setAllowGravity(false);
+    obstacle.body.setVelocityX(-this.gameSpeed);
+    obstacle.chordName = chordName;
+    obstacle.resolved = false;
+
+    const label = this.add.text(W + 100, this.groundY - 8, chordName, {
+      fontFamily: 'Arial', fontSize: '20px', fontStyle: 'bold', color: '#ffffff',
+      backgroundColor: '#1a2138', padding: {x:8, y:4}
+    }).setOrigin(0.5);
+    obstacle.label = label;
+
+    this.currentObstacle = obstacle;
+    this.requiredChord = chordName;
+    this.requiredChordText.setText(chordName);
+  }
+
+  _handleObstacleImpact(obstacle) {
+    if (obstacle.resolved || this.gameOver) return;
+    obstacle.resolved = true;
+    this._failObstacle(obstacle);
+  }
+
+  _failObstacle(obstacle) {
+    this.wrong++;
+    this.lives--;
+    this._updateStats();
+    this._spawnFeedback(obstacle.x, obstacle.y, false);
+    this._destroyObstacle(obstacle);
+
+    // Pose de choc/impact : on fige l'animation de course un court instant
+    // pour donner un retour visuel clair sur l'erreur, avant de reprendre la course.
+    this.player.play('hit');
+    this.cameras.main.shake(150, 0.006);
+    if (this.lives <= 0) { this._endGame(false); return; }
+    this.time.delayedCall(400, () => {
+      if (!this.gameOver) this.player.play('run');
+      this._spawnNextObstacle();
+    });
+  }
+
+  _succeedObstacle(obstacle) {
+    obstacle.resolved = true;
+    this.correct++;
+    this.stars++;
+    this._updateStats();
+    this._spawnFeedback(obstacle.x, obstacle.y, true);
+
+    // Le joueur saute par-dessus l'obstacle en franchissement réussi
+    if (!this.isJumping && this.player.body.blocked.down) {
+      this.player.setVelocityY(-500);
+      this.isJumping = true;
+      this.player.play('jump');
+    }
+    this._destroyObstacle(obstacle);
+    this.time.delayedCall(400, () => this._spawnNextObstacle());
+  }
+
+  _destroyObstacle(obstacle) {
+    if (obstacle.label) obstacle.label.destroy();
+    obstacle.destroy();
+  }
+
+  _spawnFeedback(x, y, positive) {
+    const tex = positive ? 'spark_good' : 'spark_bad';
+    for (let i = 0; i < 8; i++) {
+      const p = this.add.image(x, y, tex);
+      const angle = (i / 8) * Math.PI * 2;
+      this.tweens.add({
+        targets: p,
+        x: x + Math.cos(angle) * 40,
+        y: y + Math.sin(angle) * 40,
+        alpha: 0,
+        duration: 400,
+        onComplete: () => p.destroy()
+      });
+    }
+    this.starsText.setText(`★ ${this.stars}`);
+    this.livesText.setText(`❤ ${this.lives}`);
+  }
+
+  _updateStats() {
+    this.correctText.setText(`Correct: ${this.correct}`);
+    this.wrongText.setText(`Wrong: ${this.wrong}`);
+    const total = this.correct + this.wrong;
+    const acc = total > 0 ? Math.round((this.correct/total)*100) : 0;
+    this.accuracyText.setText(`Accuracy: ${acc}%`);
+  }
+
+  _endGame(won) {
+    this.gameOver = true;
+    this.physics.pause();
+    if (!won) this.player.play('hit'); // pose figée si game over par perte de vies
+    const W = this.scale.width, H = this.scale.height;
+    this.add.rectangle(W/2, H/2, W, H, 0x000000, 0.75).setScrollFactor(0);
+    this.add.text(W/2, H/2 - 40, won ? 'TEMPS ÉCOULÉ' : 'GAME OVER', {
+      fontFamily:'Arial', fontSize:'32px', fontStyle:'bold', color:'#ffffff'
+    }).setOrigin(0.5).setScrollFactor(0);
+    this.add.text(W/2, H/2 + 10,
+      `Correct: ${this.correct}  Wrong: ${this.wrong}\nAccuracy: ${this.correct+this.wrong>0 ? Math.round((this.correct/(this.correct+this.wrong))*100):0}%  Étoiles: ${this.stars}`,
+      { fontFamily:'Arial', fontSize:'16px', color:'#a78bfa', align:'center' }
+    ).setOrigin(0.5).setScrollFactor(0);
+
+    const restartBtn = this.add.text(W/2, H/2 + 70, '↻ Rejouer', {
+      fontFamily:'Arial', fontSize:'18px', color:'#22c55e', backgroundColor:'#1a2138', padding:{x:16,y:10}
+    }).setOrigin(0.5).setScrollFactor(0).setInteractive({useHandCursor:true});
+    restartBtn.on('pointerdown', () => this.scene.restart());
+  }
+
+  update(time, delta) {
+    if (this.gameOver) return;
+
+    // Parallaxe multi-couches : chaque plan défile à une vitesse différente
+    // pour donner l'illusion de profondeur (loin = lent, proche = rapide)
+    this.sea.tilePositionX += this.parallaxSpeeds.sea;
+    this.hillBack.tilePositionX += this.parallaxSpeeds.hillBack;
+    this.hillFront.tilePositionX += this.parallaxSpeeds.hillFront;
+    this.sand.tilePositionX += this.parallaxSpeeds.sand;
+
+    // Nuages : dérive lente indépendante
+    this.cloudSprites.forEach(c => {
+      c.x -= c.parallax * (delta * 0.06);
+      if (c.x < -80) c.x = this.scale.width + 80;
+    });
+
+    // Voiliers : glissent avec la mer
+    this.sailboats.forEach(b => {
+      b.x -= b.parallax * (delta * 0.09);
+      if (b.x < -60) b.x = this.scale.width + 60;
+    });
+
+    // Décor premier plan (arbres/maisons) recyclé pour donner l'illusion de continuité
+    this.decorItems.forEach(item => {
+      item.x -= this.parallaxSpeeds.decor;
+      if (item.x < -60) item.x = this.scale.width + Phaser.Math.Between(60, 160);
+    });
+
+    // Rotation continue des pales de l'éolienne
+    this.windmillBlades.rotation += delta * 0.0015;
+
+    // Reset saut au sol : on relance la course dès que le joueur retouche terre,
+    // sauf s'il est en train de jouer la pose de mort (gérée séparément).
+    if (this.player.body.blocked.down && this.isJumping) {
+      this.isJumping = false;
+      const cur = this.player.anims.currentAnim;
+      if (!cur || cur.key !== 'hit') this.player.play('run');
+    }
+
+    // --- Boucle de détection d'accord ---
+    const detected = ChordDetector.getCurrentChord();
+    this.detectedChordText.setText(detected || '--');
+    this.detectedChordText.setColor(detected === this.requiredChord ? '#22c55e' : '#38bdf8');
+
+    // Résolution : si le bon accord est détecté AVANT l'impact, on résout par anticipation
+    if (this.currentObstacle && !this.currentObstacle.resolved && detected === this.requiredChord) {
+      const dist = this.currentObstacle.x - this.player.x;
+      if (dist > 0 && dist < 260) {
+        this._succeedObstacle(this.currentObstacle);
+      }
+    }
+
+    // Nettoyage des obstacles sortis de l'écran sans résolution (sécurité)
+    this.obstacles.getChildren().forEach(o => {
+      if (o.x < -100 && !o.resolved) {
+        o.resolved = true;
+        this._destroyObstacle(o);
+      }
+    });
+  }
+}
+
+const config = {
+  type: Phaser.AUTO,
+  parent: 'game-container',
+  width: window.innerWidth,
+  height: window.innerHeight,
+  backgroundColor: '#87CEEB',
+  physics: { default: 'arcade', arcade: { gravity: { y: 0 }, debug: false } },
+  scene: [GameScene],
+  scale: { mode: Phaser.Scale.RESIZE, autoCenter: Phaser.Scale.CENTER_BOTH }
+};
+
+new Phaser.Game(config);
+}
+</script>
+</body>
+</html>
