@@ -43,9 +43,43 @@
     display: none;
   }
   #start-game-btn.ready { display: block; }
+
+  /* Bannière de rotation forcée : masque tout le reste tant que le téléphone
+     est en portrait. Le jeu (Phaser) et le setup-panel restent en dessous,
+     invisibles derrière cet overlay opaque. */
+  #rotate-banner {
+    display: none;
+    position: fixed; inset: 0; z-index: 9999;
+    background: #0a0e1a;
+    flex-direction: column; align-items: center; justify-content: center;
+    color: white; text-align: center; padding: 32px;
+  }
+  #rotate-banner .icon {
+    font-size: 64px; margin-bottom: 20px;
+    animation: rotateHint 1.8s ease-in-out infinite;
+  }
+  @keyframes rotateHint {
+    0%, 100% { transform: rotate(0deg); }
+    50% { transform: rotate(-90deg); }
+  }
+  #rotate-banner h2 { font-size: 20px; margin: 0 0 8px; color: #a78bfa; }
+  #rotate-banner p { font-size: 14px; color: #8a93b8; margin: 0; max-width: 280px; }
+
+  /* Sur mobile/tablette en portrait uniquement : afficher la bannière,
+     cacher le reste de l'application. */
+  @media (orientation: portrait) and (max-width: 900px) {
+    #rotate-banner { display: flex; }
+    #setup-panel, #game-container { visibility: hidden; }
+  }
 </style>
 </head>
 <body>
+
+<div id="rotate-banner">
+  <div class="icon">📱</div>
+  <h2>Tournez votre appareil</h2>
+  <p>Chord Runner se joue en mode paysage. Tournez votre téléphone ou votre tablette horizontalement pour commencer.</p>
+</div>
 
 <div id="setup-panel">
   <div id="setup-box">
@@ -970,8 +1004,33 @@ const config = {
   scale: { mode: Phaser.Scale.RESIZE, autoCenter: Phaser.Scale.CENTER_BOTH }
 };
 
-new Phaser.Game(config);
+window.__chordRunnerGame = new Phaser.Game(config);
 }
+
+/* ============================================================
+   5. GESTION DE L'ORIENTATION — pause réelle du jeu en portrait
+   La bannière CSS masque déjà l'affichage, mais sans ceci Phaser
+   continuerait de tourner (boucle de jeu, timer, micro) derrière
+   l'overlay, invisible pour le joueur. On coupe donc explicitement.
+   ============================================================ */
+function isPortraitMobile() {
+  return window.matchMedia('(orientation: portrait) and (max-width: 900px)').matches;
+}
+
+function handleOrientationChange() {
+  const game = window.__chordRunnerGame;
+  if (!game) return; // le jeu n'a pas encore été lancé (on est encore sur setup-panel)
+
+  if (isPortraitMobile()) {
+    game.loop.pause(); // coupe toute la boucle principale (update + render)
+  } else {
+    game.loop.resume();
+  }
+}
+
+window.addEventListener('orientationchange', () => setTimeout(handleOrientationChange, 100));
+window.addEventListener('resize', handleOrientationChange);
+
 </script>
 </body>
 </html>
